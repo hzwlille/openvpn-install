@@ -181,6 +181,34 @@ parse_args() {
 				shift
 				shift
 				;;
+			--setserveraddr|--ddns|--ddnsuser|--ddnszone|--ddnsurl|--restore)
+				[ -n "$2" ] || show_usage "Missing value for '$1'."
+				case $1 in
+					--setserveraddr) set_addr="$2" ;;
+					--ddns) ddns_provider="$2" ;;
+					--ddnsuser) ddns_user="$2" ;;
+					--ddnszone) ddns_zone="$2" ;;
+					--ddnsurl) ddns_url="$2" ;;
+					--restore) restore_file="$2" ;;
+				esac
+				shift 2
+				;;
+			--ddnsupdate)
+				ddns_update=1
+				shift
+				;;
+			--ddnsdisable)
+				ddns_disable=1
+				shift
+				;;
+			--backup)
+				do_backup=1
+				shift
+				if [ -n "$1" ] && [[ "$1" != -* ]]; then
+					backup_file="$1"
+					shift
+				fi
+				;;
 			-y|--yes)
 				assume_yes=1
 				shift
@@ -196,6 +224,7 @@ parse_args() {
 }
 
 check_args() {
+	check_ddns_args
 	if [ "$auto" != 0 ] && [ -e "$OVPN_CONF" ]; then
 		show_usage "Invalid parameter '--auto'. OpenVPN is already set up on this server."
 	fi
@@ -382,6 +411,16 @@ Options:
   --listclients                  list the names of existing clients
   --revokeclient [client name]   revoke an existing client
   --uninstall                    remove OpenVPN and delete all configuration
+  --setserveraddr [DNS name or IP]  change the server address of an existing install and re-export clients
+  --ddns [provider]              keep the domain's IP updated: cloudflare, duckdns, dyndns2 or custom
+                                 (token from OVPN_DDNS_TOKEN or a hidden prompt)
+  --ddnsuser [username]          username for dyndns2
+  --ddnszone [zone]              Cloudflare zone (optional, detected automatically)
+  --ddnsurl [URL]                update URL for dyndns2 or custom ({ip}, {domain}, {token})
+  --ddnsupdate                   update the dynamic DNS record now
+  --ddnsdisable                  disable dynamic DNS
+  --backup [file]                back up the server configuration and keys for migration
+  --restore [file]               restore a backup on a new server
   -y, --yes                      assume "yes" as answer to prompts when revoking a client or removing OpenVPN
   -h, --help                     show this help message and exit
 
@@ -423,6 +462,7 @@ cat <<EOF
 
 Note: Make sure this DNS name '$1'
       resolves to the IPv4 address of this server.
+      To keep it updated automatically, run: sudo bash $0 --ddns [provider]
 EOF
 }
 
@@ -1010,6 +1050,9 @@ crl-verify crl.pem" >> "$OVPN_CONF"
 	if [[ "$protocol" = "udp" ]]; then
 		echo "explicit-exit-notify" >> "$OVPN_CONF"
 	fi
+	if [ -z "$listen_addr" ] && check_dns_name "$public_ip"; then
+		unbind_local_addr
+	fi
 }
 
 get_export_dir() {
@@ -1176,8 +1219,9 @@ select_menu_option() {
 	echo "   4) Revoke an existing client"
 	echo "   5) Remove OpenVPN"
 	echo "   6) Exit"
+	echo "   7) Server address, dynamic DNS and backup"
 	read -rp "Option: " option
-	until [[ "$option" =~ ^[1-6]$ ]]; do
+	until [[ "$option" =~ ^[1-7]$ ]]; do
 		echo "$option: invalid selection."
 		read -rp "Option: " option
 	done
@@ -1324,6 +1368,7 @@ print_remove_ovpn() {
 }
 
 disable_ovpn_service() {
+	remove_ddns
 	if [ "$os" != "openSUSE" ]; then
 		systemctl disable --now openvpn-server@server.service
 	else
@@ -1358,6 +1403,420 @@ print_ovpn_removal_aborted() {
 	echo "OpenVPN removal aborted!"
 }
 
+# ---- Server address, dynamic DNS and migration ----
+
+get_client_addr() {
+	awk '/^remote /{print $2; exit}' /etc/openvpn/server/client-common.txt
+}
+
+# Let OpenVPN listen on all addresses so it survives a change of the local IP
+unbind_local_addr() {
+	sed --follow-symlinks -i '/^local /d' "$OVPN_CONF"
+}
+
+restart_ovpn_service() {
+	if [ "$os" != "openSUSE" ]; then
+		systemctl restart openvpn-server@server.service
+	else
+		systemctl restart openvpn@server.service
+	fi
+}
+
+set_server_addr() {
+	new_addr="$1"
+	common=/etc/openvpn/server/client-common.txt
+	[ -f "$common" ] || exiterr "$common not found."
+	old_addr=$(get_client_addr)
+	sed --follow-symlinks -i "s/^remote [^ ]*/remote $new_addr/" "$common" || exiterr "Could not update $common."
+	if check_dns_name "$new_addr" && grep -q '^local ' "$OVPN_CONF"; then
+		unbind_local_addr
+		restart_ovpn_service
+	fi
+	echo
+	echo "Server address changed from $old_addr to $new_addr."
+	get_export_dir
+	while IFS= read -r client; do
+		[ -n "$client" ] || continue
+		new_client
+		echo "Exported: $export_dir$client.ovpn"
+	done < <(tail -n +2 /etc/openvpn/server/easy-rsa/pki/index.txt | grep "^V" | cut -d '=' -f 2)
+	echo "Re-import these files on your devices once."
+	if [ -f "$DDNS_CONF" ] && [ "$old_addr" != "$new_addr" ]; then
+		remove_ddns
+		[ -z "$ddns_provider" ] && echo "Dynamic DNS for $old_addr was disabled. Run '--ddns' again to enable it for $new_addr."
+	fi
+	if check_dns_name "$new_addr" && [ -z "$ddns_provider" ]; then
+		show_dns_name_note "$new_addr"
+	fi
+}
+
+install_ddns_pkg() {
+	hash "$1" 2>/dev/null && return 0
+	case "$os" in
+		debian|ubuntu)
+			export DEBIAN_FRONTEND=noninteractive
+			{ apt-get -yqq update || apt-get -yqq update; apt-get -yqq install "$1" >/dev/null; } || exiterr2
+			;;
+		centos) yum -y -q install "$1" >/dev/null || exiterr3 ;;
+		fedora) dnf install -y "$1" >/dev/null || exiterr "'dnf install' failed." ;;
+		*) zypper install -y "$1" >/dev/null || exiterr4 ;;
+	esac
+}
+
+# Validate dynamic DNS options and collect the token before anything is changed
+prepare_ddns() {
+	ddns_domain=$(tr '[:upper:]' '[:lower:]' <<< "$1")
+	check_dns_name "$ddns_domain" || exiterr "Dynamic DNS requires a domain name as the server address."
+	case "$ddns_provider" in
+		cloudflare) ;;
+		duckdns)
+			[[ "$ddns_domain" == *.duckdns.org ]] || exiterr "DuckDNS requires a domain ending in .duckdns.org."
+			;;
+		dyndns2)
+			[ -n "$ddns_user" ] || exiterr "dyndns2 requires '--ddnsuser [username]'."
+			;;
+		custom)
+			[ -n "$ddns_url" ] || exiterr "custom requires '--ddnsurl [URL]'."
+			;;
+		*)
+			exiterr "Invalid dynamic DNS provider. Use cloudflare, duckdns, dyndns2 or custom."
+			;;
+	esac
+	if [ -n "$ddns_url" ] && [[ "$ddns_url" != https://* ]]; then
+		exiterr "The dynamic DNS URL must start with https://."
+	fi
+	if [ -n "$ddns_zone" ] && ! check_dns_name "$ddns_zone"; then
+		exiterr "Invalid DNS zone."
+	fi
+	ddns_token="$OVPN_DDNS_TOKEN"
+	if [ -z "$ddns_token" ] && { [ "$ddns_provider" != custom ] || [[ "$ddns_url" == *'{token}'* ]]; }; then
+		[ -t 0 ] || exiterr "Set the OVPN_DDNS_TOKEN environment variable or run interactively to enter the token."
+		read -rsp "API token or password for $ddns_provider: " ddns_token
+		echo
+		[ -n "$ddns_token" ] || exiterr "No token entered."
+	fi
+	if [[ "$ddns_token$ddns_user$ddns_url" == *$'\n'* ]]; then
+		exiterr "Invalid dynamic DNS settings."
+	fi
+}
+
+write_ddns_updater() {
+	mkdir -p /usr/local/sbin
+	cat > "$DDNS_BIN" <<'EOF'
+#!/bin/bash
+# Generated by openvpn-install.sh. Keeps the VPN domain pointed at this server.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+conf=/etc/openvpn/server/ddns.conf
+state=/var/lib/openvpn-ddns.last
+fail() { echo "Error: $1" >&2; exit 1; }
+
+[ -f "$conf" ] || fail "Dynamic DNS is not configured."
+# shellcheck disable=SC1090
+. "$conf"
+
+ip=""
+for u in https://ipv4.icanhazip.com https://api.ipify.org https://ip1.dynupdate.no-ip.com; do
+	ip=$(curl -4 -fsS -m 10 "$u" 2>/dev/null | tr -d '[:space:]')
+	[[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && break
+	ip=""
+done
+[ -n "$ip" ] || fail "Could not detect the public IPv4 address."
+
+key="$DDNS_DOMAIN $ip"
+if [ "$1" != "--force" ] && [ "$(cat "$state" 2>/dev/null)" = "$key" ] \
+	&& [ -n "$(find "$state" -mmin -1440 2>/dev/null)" ]; then
+	exit 0
+fi
+
+# Pass secrets to curl on stdin so they stay out of the process list
+q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+enc() { jq -rn --arg v "$1" '$v|@uri'; }
+
+cf() {
+	local out
+	out=$(printf 'header = %s\n' "$(q "Authorization: Bearer $DDNS_TOKEN")" \
+		| curl -sS -m 20 -K - -H 'Content-Type: application/json' "$@") || fail "Cloudflare request failed."
+	[ "$(jq -r '.success' <<< "$out" 2>/dev/null)" = true ] \
+		|| fail "Cloudflare: $(jq -r '[.errors[]?.message]|join("; ")' <<< "$out" 2>/dev/null)"
+	printf '%s' "$out"
+}
+
+case "$DDNS_PROVIDER" in
+	cloudflare)
+		api=https://api.cloudflare.com/client/v4
+		zone_id=""
+		zone=${DDNS_ZONE:-$DDNS_DOMAIN}
+		while [[ "$zone" == *.* ]]; do
+			out=$(cf "$api/zones?name=$zone") || exit 1
+			zone_id=$(jq -r '.result[0].id // empty' <<< "$out")
+			{ [ -n "$zone_id" ] || [ -n "$DDNS_ZONE" ]; } && break
+			zone=${zone#*.}
+		done
+		[ -n "$zone_id" ] || fail "Cloudflare zone for $DDNS_DOMAIN not found. Check the token permissions."
+		out=$(cf "$api/zones/$zone_id/dns_records?type=A&name=$DDNS_DOMAIN") || exit 1
+		count=$(jq '.result|length' <<< "$out")
+		[ "$count" -le 1 ] || fail "$DDNS_DOMAIN has several A records. Keep only one."
+		body=$(jq -nc --arg n "$DDNS_DOMAIN" --arg c "$ip" '{type:"A",name:$n,content:$c,ttl:60,proxied:false}')
+		if [ "$count" = 1 ]; then
+			cf -X PATCH -d "$body" "$api/zones/$zone_id/dns_records/$(jq -r '.result[0].id' <<< "$out")" >/dev/null || exit 1
+		else
+			cf -X POST -d "$body" "$api/zones/$zone_id/dns_records" >/dev/null || exit 1
+		fi
+		;;
+	duckdns)
+		sub=${DDNS_DOMAIN%.duckdns.org}
+		sub=${sub##*.}
+		out=$(printf 'url = %s\n' "$(q "https://www.duckdns.org/update?domains=$sub&token=$(enc "$DDNS_TOKEN")&ip=$ip")" \
+			| curl -fsS -m 20 -K - 2>/dev/null) || fail "DuckDNS request failed."
+		[ "$out" = OK ] || fail "DuckDNS rejected the update. Check the domain and token."
+		;;
+	dyndns2)
+		url=${DDNS_URL:-https://dynupdate.no-ip.com/nic/update}
+		out=$(printf 'url = %s\nuser = %s\n' "$(q "$url?hostname=$DDNS_DOMAIN&myip=$ip")" "$(q "$DDNS_USER:$DDNS_TOKEN")" \
+			| curl -fsS -m 20 -A 'openvpn-ddns/1.0' -K - 2>/dev/null) || fail "dyndns2 request failed. Check the URL and credentials."
+		[[ "$out" == good* || "$out" == nochg* ]] || fail "dyndns2 rejected the update: ${out:0:40}"
+		;;
+	custom)
+		url=${DDNS_URL//'{ip}'/$ip}
+		url=${url//'{domain}'/$DDNS_DOMAIN}
+		url=${url//'{token}'/$(enc "$DDNS_TOKEN")}
+		printf 'url = %s\n' "$(q "$url")" | curl -fsS -m 20 -o /dev/null -K - 2>/dev/null \
+			|| fail "Custom dynamic DNS request failed."
+		;;
+	*)
+		fail "Unknown provider."
+		;;
+esac
+echo "$key" > "$state"
+echo "Dynamic DNS: $DDNS_DOMAIN -> $ip"
+EOF
+	chmod 700 "$DDNS_BIN"
+}
+
+enable_ddns_timer() {
+	install_ddns_pkg curl
+	install_ddns_pkg jq
+	write_ddns_updater
+	cat > /etc/systemd/system/openvpn-ddns.service <<EOF
+[Unit]
+Description=Update the dynamic DNS record of the OpenVPN server
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=$DDNS_BIN
+EOF
+	cat > /etc/systemd/system/openvpn-ddns.timer <<EOF
+[Unit]
+Description=Check the OpenVPN server IP every 5 minutes
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOF
+	systemctl daemon-reload
+	systemctl enable --now openvpn-ddns.timer >/dev/null 2>&1 || exiterr "Could not enable openvpn-ddns.timer."
+}
+
+setup_ddns() {
+	install_ddns_pkg curl
+	install_ddns_pkg jq
+	write_ddns_updater
+	[ -f "$DDNS_CONF" ] && cp -p "$DDNS_CONF" "$DDNS_CONF.bak"
+	(
+		umask 077
+		printf 'DDNS_PROVIDER=%q\nDDNS_DOMAIN=%q\nDDNS_TOKEN=%q\nDDNS_USER=%q\nDDNS_ZONE=%q\nDDNS_URL=%q\n' \
+			"$ddns_provider" "$ddns_domain" "$ddns_token" "$ddns_user" "$ddns_zone" "$ddns_url" > "$DDNS_CONF"
+	)
+	chmod 600 "$DDNS_CONF"
+	echo
+	if ! "$DDNS_BIN" --force; then
+		if [ -f "$DDNS_CONF.bak" ]; then
+			mv -f "$DDNS_CONF.bak" "$DDNS_CONF"
+		else
+			remove_ddns
+		fi
+		exiterr "Dynamic DNS setup failed. OpenVPN itself is installed; retry with '--ddns $ddns_provider'."
+	fi
+	rm -f "$DDNS_CONF.bak"
+	enable_ddns_timer
+	echo "The IP address of $ddns_domain will be checked every 5 minutes."
+}
+
+remove_ddns() {
+	if [ -f /etc/systemd/system/openvpn-ddns.timer ]; then
+		systemctl disable --now openvpn-ddns.timer >/dev/null 2>&1
+		rm -f /etc/systemd/system/openvpn-ddns.timer /etc/systemd/system/openvpn-ddns.service
+		systemctl daemon-reload
+	fi
+	rm -f "$DDNS_BIN" "$DDNS_CONF" /var/lib/openvpn-ddns.last
+}
+
+ddns_menu() {
+	echo
+	echo "Current server address: $(get_client_addr)"
+	if [ -f "$DDNS_CONF" ]; then
+		echo "Dynamic DNS: enabled ($(sed -n 's/^DDNS_PROVIDER=//p' "$DDNS_CONF"))"
+	else
+		echo "Dynamic DNS: disabled"
+	fi
+	echo
+	echo "   1) Change the server address (domain or IP)"
+	echo "   2) Enable dynamic DNS"
+	echo "   3) Update dynamic DNS now"
+	echo "   4) Disable dynamic DNS"
+	echo "   5) Back up this server for migration"
+	read -rp "Option: " ddns_opt
+	case "$ddns_opt" in
+		1)
+			read -rp "New server address: " new_addr
+			[ -z "$new_addr" ] && abort_and_exit
+			check_dns_name "$new_addr" || check_ip "$new_addr" || exiterr "Invalid server address."
+			set_server_addr "$new_addr"
+			;;
+		2)
+			echo "   1) Cloudflare"
+			echo "   2) DuckDNS"
+			echo "   3) dyndns2 (No-IP, Dynu, ...)"
+			echo "   4) Custom URL"
+			read -rp "Provider: " p
+			case "$p" in
+				1) ddns_provider=cloudflare ;;
+				2) ddns_provider=duckdns ;;
+				3)
+					ddns_provider=dyndns2
+					read -rp "Username: " ddns_user
+					read -rp "Update URL [https://dynupdate.no-ip.com/nic/update]: " ddns_url
+					;;
+				4)
+					ddns_provider=custom
+					read -rp "Update URL with {ip}, {domain}, {token}: " ddns_url
+					;;
+				*) abort_and_exit ;;
+			esac
+			prepare_ddns "$(get_client_addr)"
+			setup_ddns
+			;;
+		3) run_ddns_update ;;
+		4) remove_ddns; echo "Dynamic DNS disabled." ;;
+		5) backup_server ;;
+		*) abort_and_exit ;;
+	esac
+}
+
+run_ddns_update() {
+	[ -x "$DDNS_BIN" ] || exiterr "Dynamic DNS is not enabled. Run '--ddns [provider]' first."
+	"$DDNS_BIN" --force || exit 1
+}
+
+backup_server() {
+	get_export_dir
+	[ -n "$backup_file" ] || backup_file="${export_dir}openvpn-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+	[ -e "$backup_file" ] && exiterr "$backup_file already exists."
+	( umask 077; tar -czf "$backup_file" -C /etc/openvpn/server . ) || exiterr "Could not create $backup_file."
+	[ "$export_to_home_dir" = 1 ] && chown "$SUDO_USER:$SUDO_USER" "$backup_file"
+	chmod 600 "$backup_file"
+	echo
+	echo "Backup saved to: $backup_file"
+	echo "It contains private keys and any dynamic DNS token. Keep it secret."
+	echo "On the new server, run: sudo bash openvpn-install.sh --restore $(basename "$backup_file")"
+	check_dns_name "$(get_client_addr)" || echo "Note: clients use an IP address. Run '--setserveraddr [domain]' first to avoid re-importing client files."
+}
+
+restore_server() {
+	check_nftables
+	install_wget
+	install_iproute
+	show_header
+	listing=$(tar -tzf "$restore_file" 2>/dev/null) || exiterr "Cannot read backup $restore_file."
+	if grep -Eq '(^/|(^|/)\.\.(/|$))' <<< "$listing"; then
+		exiterr "Invalid paths in backup."
+	fi
+	for f in server.conf client-common.txt ca.crt server.crt server.key tc.key crl.pem easy-rsa/easyrsa; do
+		grep -qx "\(\./\)\?$f" <<< "$listing" || exiterr "Invalid backup: $f is missing."
+	done
+	port=$(tar -xzOf "$restore_file" --wildcards '*server.conf' 2>/dev/null | awk '/^port /{print $2; exit}')
+	protocol=$(tar -xzOf "$restore_file" --wildcards '*server.conf' 2>/dev/null | awk '/^proto /{print $2; exit}')
+	[[ "$port" =~ ^[0-9]+$ && "$protocol" =~ ^(udp|tcp)$ ]] || exiterr "Invalid port or protocol in backup."
+	auto=1
+	detect_ip
+	detect_ipv6
+	if tar -xzOf "$restore_file" --wildcards '*server.conf' | grep -q '^server-ipv6'; then
+		ip6=restored
+	else
+		ip6=""
+	fi
+	show_start_setup
+	check_firewall
+	disable_limitnproc
+	install_pkgs
+	mkdir -p /etc/openvpn/server
+	tar -xzf "$restore_file" -C /etc/openvpn/server --no-same-owner || exiterr "Could not extract backup."
+	cd /etc/openvpn/server || exit 1
+	chown nobody:"$group_name" crl.pem
+	chmod o+x /etc/openvpn/server/
+	sed -i "s/^group .*/group $group_name/" "$OVPN_CONF"
+	if check_dns_name "$(get_client_addr)"; then
+		unbind_local_addr
+	else
+		sed -i "s/^local .*/local $ip/" "$OVPN_CONF"
+		check_nat_ip
+		sed -i "s/^remote [^ ]*/remote ${public_ip:-$ip}/" client-common.txt
+		echo "Clients use an IP address. Export them again with '--exportclient [name]'."
+	fi
+	update_sysctl
+	create_firewall_rules
+	if [ "$os" != "openSUSE" ]; then
+		update_rclocal
+	fi
+	update_selinux
+	start_openvpn_service
+	echo
+	echo "OpenVPN restored. Client address: $(get_client_addr)"
+	if [ -f "$DDNS_CONF" ]; then
+		chmod 600 "$DDNS_CONF"
+		enable_ddns_timer
+		"$DDNS_BIN" --force || exiterr "OpenVPN is restored, but the DNS update failed. It will be retried automatically."
+	elif check_dns_name "$(get_client_addr)"; then
+		show_dns_name_note "$(get_client_addr)"
+	fi
+	exit 0
+}
+
+check_ddns_args() {
+	addr_cmd=0
+	{ [ -n "$set_addr" ] || [ -n "$ddns_provider" ]; } && addr_cmd=1
+	new_cmds=$((addr_cmd + ddns_update + ddns_disable + do_backup))
+	old_cmds=$((add_client + export_client + list_clients + revoke_client + remove_ovpn))
+	install_opts="$listen_addr$server_addr$server_proto$server_port$first_client_name$dns1$dns2"
+	if [ -n "$ddns_user$ddns_zone$ddns_url" ] && [ -z "$ddns_provider" ]; then
+		show_usage "'--ddnsuser', '--ddnszone' and '--ddnsurl' require '--ddns'."
+	fi
+	if [ -n "$restore_file" ]; then
+		[ -e "$OVPN_CONF" ] && exiterr "OpenVPN is already set up on this server."
+		{ [ "$((new_cmds + old_cmds + auto))" -gt 0 ] || [ -n "$install_opts" ]; } && show_usage "'--restore' cannot be combined with other parameters."
+		[ -f "$restore_file" ] || exiterr "Backup file not found: $restore_file"
+		return 0
+	fi
+	[ "$new_cmds" = 0 ] && return 0
+	if [ "$new_cmds" -gt 1 ] || [ "$old_cmds" -gt 0 ]; then
+		show_usage "Invalid combination of parameters."
+	fi
+	if [ -n "$set_addr" ]; then
+		[ -e "$OVPN_CONF" ] || exiterr "You must first set up OpenVPN. Use '--auto --serveraddr' for a new install."
+		check_dns_name "$set_addr" || check_ip "$set_addr" || exiterr "Invalid server address. Must be a fully qualified domain name (FQDN) or an IPv4 address."
+	fi
+	if [ -e "$OVPN_CONF" ]; then
+		[ -n "$ddns_provider" ] && prepare_ddns "${set_addr:-$(get_client_addr)}"
+	else
+		[ -n "$ddns_provider" ] || exiterr "You must first set up OpenVPN before using this option."
+		{ [ "$auto" != 0 ] && check_dns_name "$server_addr"; } || show_usage "'--ddns' during install requires '--auto --serveraddr [DNS name]'."
+		prepare_ddns "$server_addr"
+	fi
+	return 0
+}
+
 ovpnsetup() {
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1389,9 +1848,25 @@ client=""
 dns=""
 dns1=""
 dns2=""
+DDNS_CONF="/etc/openvpn/server/ddns.conf"
+DDNS_BIN="/usr/local/sbin/openvpn-ddns"
+set_addr="" ddns_provider="" ddns_user="" ddns_zone="" ddns_url="" ddns_token=""
+restore_file="" backup_file=""
+ddns_update=0 ddns_disable=0 do_backup=0
 
 parse_args "$@"
 check_args
+
+[ -n "$restore_file" ] && restore_server
+if [ "$new_cmds" = 1 ] && [ -e "$OVPN_CONF" ]; then
+	show_header
+	[ -n "$set_addr" ] && set_server_addr "$set_addr"
+	[ -n "$ddns_provider" ] && setup_ddns
+	[ "$ddns_update" = 1 ] && run_ddns_update
+	[ "$ddns_disable" = 1 ] && { remove_ddns; echo "Dynamic DNS disabled."; }
+	[ "$do_backup" = 1 ] && backup_server
+	exit 0
+fi
 
 if [ "$add_client" = 1 ]; then
 	show_header
@@ -1496,10 +1971,13 @@ if [[ ! -e "$OVPN_CONF" ]]; then
 	create_client_common
 	start_openvpn_service
 	new_client
-	if [ "$auto" != 0 ] && check_dns_name "$server_addr"; then
+	if [ "$auto" != 0 ] && check_dns_name "$server_addr" && [ -z "$ddns_provider" ]; then
 		show_dns_name_note "$server_addr"
 	fi
 	finish_setup
+	if [ -n "$ddns_provider" ]; then
+		setup_ddns
+	fi
 else
 	show_header
 	select_menu_option
@@ -1557,6 +2035,10 @@ else
 			fi
 		;;
 		6)
+			exit 0
+		;;
+		7)
+			ddns_menu
 			exit 0
 		;;
 	esac

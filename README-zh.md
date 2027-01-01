@@ -145,6 +145,10 @@ To customize options, you may also run this script without arguments.
 ```
 </details>
 
+## 域名连接与迁移
+
+如需让客户端通过域名连接、自动更新 IP 并迁移到其他服务器，请参见 **[域名连接、动态 DNS 与服务器迁移](docs/ddns-zh.md)**。这些功能需要使用本仓库中的 `openvpn-install.sh`。
+
 ## 下一步
 
 安装完成后，你可以再次运行脚本来管理用户或者卸载 OpenVPN。

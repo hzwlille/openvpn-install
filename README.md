@@ -145,6 +145,10 @@ To customize options, you may also run this script without arguments.
 ```
 </details>
 
+## Domain name and migration
+
+To connect clients by domain, keep its IP updated automatically and move to another server, see **[Domain name, dynamic DNS and migration](docs/ddns.md)**. Use the `openvpn-install.sh` from this repository for these features.
+
 ## Next steps
 
 After setup, you can run the script again to manage users or uninstall OpenVPN.
